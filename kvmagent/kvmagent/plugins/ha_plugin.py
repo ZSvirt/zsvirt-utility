@@ -2405,6 +2405,9 @@ class HaPlugin(kvmagent.KvmAgent):
 
             vms = lvm.get_running_vm_root_volume_on_vg(vg)
             killed_vm_uuids, vms_to_clean = signal_sharedblock_vms(vms, cmd.strategy)
+            surviving_vm_uuids = [
+                vm.uuid for vm in vms_to_clean if vm.uuid not in killed_vm_uuids
+            ]
 
             for vm in vms_to_clean:
                 for volume in vm.volumes:
@@ -2423,13 +2426,23 @@ class HaPlugin(kvmagent.KvmAgent):
                 self.report_self_fencer_triggered([vg], ','.join(killed_vm_uuids))
                 clean_network_config(killed_vm_uuids)
 
+            if len(surviving_vm_uuids) != 0:
+                failed_vm_uuids = ','.join(surviving_vm_uuids)
+                logger.warn(
+                    'failed to fence sharedblock storage %s, vm processes still exist: %s' %
+                    (vg, failed_vm_uuids))
+                self.report_self_fencer_triggered(
+                    [vg], failed_vm_uuids,
+                    'primary storage[uuids:%s] heartbeat fail, self fencer failed to stop vm processes[uuids:%s]; fencing is incomplete' %
+                    ([vg], failed_vm_uuids))
+
             lvm.remove_partial_lv_dm(vg)
 
             if lvm.check_vg_status(vg, cmd.storageCheckerTimeout, True)[0] is False:
                 lvm.drop_vg_lock(vg)
                 lvm.remove_device_map_for_vg_except(vg, [self.sblk_health_checker.get_record_vm_device_map(vg)])
 
-            return True
+            return len(surviving_vm_uuids) == 0
 
         def fire_fencer(failed_vgs):
             @thread.AsyncThread
@@ -3030,7 +3043,7 @@ class HaPlugin(kvmagent.KvmAgent):
 
 
     @thread.AsyncThread
-    def report_self_fencer_triggered(self, ps_uuids, vm_uuids_string=None):
+    def report_self_fencer_triggered(self, ps_uuids, vm_uuids_string=None, failure_reason=None):
         url = self.config.get(kvmagent.SEND_COMMAND_URL)
         if not url:
             logger.warn('cannot find SEND_COMMAND_URL, unable to report self fencer triggered on [psList:%s]' % ps_uuids)
@@ -3048,7 +3061,9 @@ class HaPlugin(kvmagent.KvmAgent):
             cmd.hostUuid = host_uuid
             cmd.vmUuidsString = vm_uuids_string
             cmd.fencerFailure = True
-            cmd.reason = "primary storage[uuids:%s] on host[uuid:%s] heartbeat fail, self fencer has been triggered" % (ps_uuids, host_uuid)
+            cmd.reason = failure_reason or (
+                "primary storage[uuids:%s] on host[uuid:%s] heartbeat fail, self fencer has been triggered" %
+                (ps_uuids, host_uuid))
 
             logger.debug(
                 'host[uuid:%s] primary storage[psList:%s], triggered self fencer, report it to %s' % (
