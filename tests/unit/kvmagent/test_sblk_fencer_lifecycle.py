@@ -1,6 +1,8 @@
 """Execute actual fencing/liveness methods with storage, network and VM effects isolated."""
 import ast
+import errno
 from pathlib import Path
+import signal
 import threading
 from types import SimpleNamespace as NS
 
@@ -86,6 +88,28 @@ def test_known_storage_failure_still_uses_target_batch_fencer():
     assert plugin.sblk_health_checker.fired_vgs
 
 
+def test_surviving_vm_keeps_storage_unfenced_and_reports_failure():
+    plugin, env, events = fixture_plugin(no_way=False)
+    exited_vm = NS(uuid='vm-exits', volumes=[])
+    surviving_vm = NS(uuid='vm-survives', volumes=[])
+    env['lvm'].get_running_vm_root_volume_on_vg = lambda vg: [exited_vm, surviving_vm]
+    env['signal_sharedblock_vms'] = lambda vms, strategy: (
+        events.append(('kill', strategy)) or ['vm-exits'], [exited_vm, surviving_vm])
+
+    env['do_heartbeat_on_sharedblock'](plugin, None)
+
+    assert ('kill', 'Force') in events
+    assert ('fenced', (['vg'], 'vm-exits')) in events
+    failures = [event[1] for event in events
+                if event[0] == 'fenced' and len(event[1]) == 3]
+    assert len(failures) == 1
+    ps_uuids, vm_uuids, reason = failures[0]
+    assert ps_uuids == ['vg']
+    assert vm_uuids == 'vm-survives'
+    assert 'fencing is incomplete' in reason
+    assert not plugin.sblk_health_checker.fired_vgs
+
+
 def test_stale_probe_does_not_change_new_worker_generation_or_fence():
     plugin, env, events = fixture_plugin(next_generation=2)
     env['do_heartbeat_on_sharedblock'](plugin, None)
@@ -166,3 +190,31 @@ def test_recovery_during_vm_lookup_invalidates_pending_pause():
     env['do_heartbeat_on_sharedblock'](plugin, None)
     assert not any(event[0] == 'pause' for event in events)
     assert not plugin.sblk_health_checker.fired_vgs
+
+
+def test_signal_sharedblock_vms_leaves_survivors_out_of_killed_list():
+    now = [0.0]
+    sent = []
+
+    def sleep(seconds):
+        now[0] += seconds
+
+    env = {
+        'os': NS(kill=lambda pid, sig: sent.append((pid, sig)),
+                 path=NS(exists=lambda path: path == '/proc/200')),
+        'time': NS(time=lambda: now[0], sleep=sleep),
+        'signal': signal, 'errno': errno, 'traceback': NS(format_exc=lambda: ''),
+        'logger': NS(warn=lambda *args: None, debug=lambda *args: None),
+        'host_storage_name': 'storage',
+        'not_exec_kill_vm': lambda *args: False,
+        '_pid_cmdline_has_uuid': lambda *args: True
+    }
+    load_methods(('signal_sharedblock_vms',), env)
+    vms = [NS(uuid='vm-exits', pid=100), NS(uuid='vm-survives', pid=200)]
+
+    killed, to_clean = env['signal_sharedblock_vms'](vms, 'Force')
+
+    assert sent == [(100, signal.SIGKILL), (200, signal.SIGKILL)]
+    assert killed == ['vm-exits']
+    assert to_clean == vms
+    assert now[0] == 5
